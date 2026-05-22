@@ -2,6 +2,8 @@
 #define TRITON_STRUCTURED_TO_MEMREF_CONVERSION_PASSES_H
 
 #include "triton-shared/Conversion/StructuredToMemref/StructuredToMemref.h"
+#include "triton-shared/Conversion/StructuredToMemref/EliminateRedundantVectorTransfers.h"
+#include "triton-shared/Conversion/StructuredToMemref/EliminateRedundantMemrefCopy.h"
 
 namespace mlir {
 namespace triton {

@@ -1,6 +1,10 @@
 add_triton_library(StructuredToMemref
   StructuredToMemref.cpp
   StructuredToMemrefPass.cpp
+  ### ACL OPT START ###
+  EliminateRedundantVectorTransfers.cpp
+  EliminateRedundantMemrefCopy.cpp
+  ### ACL OPT END ###
 
   DEPENDS
   StructuredToMemrefConversionPassIncGen

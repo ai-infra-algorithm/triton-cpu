@@ -6,6 +6,7 @@ import triton
 
 import os, subprocess, tempfile, platform
 import importlib
+import importlib.resources
 import importlib.util
 import sys
 

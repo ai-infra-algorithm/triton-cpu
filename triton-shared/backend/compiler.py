@@ -443,14 +443,14 @@ class CPUBackend(BaseBackend):
                 
                 tiled1 = structured.TileUsingForOp(
                     matmuls.result,
-                    sizes=[2048, 256, 256],
+                    sizes=[1024, 1024, 1024],
                     interchange=Attribute.parse("[0, 2, 1]"),
                 )
 
-                _tile = 4 * self.sve_vscale
+                #_tile = 4 * self.sve_vscale
                 tiled2 = structured.TileUsingForOp(
                     tiled1.results[0],
-                    sizes=[_tile, _tile, 1],
+                    sizes=[8, 32, 8],
                     interchange=Attribute.parse("[0, 1, 2]"),
                 )
 
@@ -530,6 +530,68 @@ class CPUBackend(BaseBackend):
             with InsertionPoint(sequence.body):
                 vec = structured.VectorizeChildrenAndApplyPatternsOp(sequence.bodyTarget, vectorize_padding=True, vectorize_nd_extract=True) 
                 transform.YieldOp([vec])
+
+### ACL OPT START ###
+        def eliminate_redundant_transfers_schedule():
+            sequence = transform.NamedSequenceOp(
+                "eliminate_redundant_transfers_schedule",
+                [transform.AnyOpType.get()],
+                [transform.AnyOpType.get()],
+                arg_attrs = [{"transform.consumed": UnitAttr.get()}],
+            )
+            with InsertionPoint(sequence.body):
+                cse1 = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    sequence.bodyTarget,
+                    "cse",
+                )
+
+                can1 = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    cse1.result,
+                    "canonicalize",
+                )
+
+                funcs = structured.MatchOp.match_op_names(
+                    transform.AnyOpType.get(),
+                    can1.result,
+                    ["func.func"]
+                )
+
+                # 消除冗余的 vector transfer 操作
+                eliminate = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    funcs.result,
+                    "triton-cpu-eliminate-redundant-vector-transfers",
+                )
+
+                # 消除冗余的 memref.copy 和 alloc 操作
+                eliminate_copy = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    eliminate.result,
+                    "triton-cpu-eliminate-redundant-memref-copy",
+                )
+
+                cse2 = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    eliminate_copy.result,
+                    "cse",
+                )
+
+                can2 = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    cse2.result,
+                    "canonicalize",
+                )
+
+                parent = transform.get_parent_op(
+                    transform.AnyOpType.get(),
+                    can2.result,
+                    deduplicate=True,
+                )
+
+                transform.YieldOp([parent])
+### ACL OPT END ###
 
         def bufferize_schedule():
             sequence = transform.NamedSequenceOp(
@@ -947,7 +1009,16 @@ class CPUBackend(BaseBackend):
                     transform.FailurePropagationMode.Propagate,
                     [sequence.bodyTarget],
                 )
-                
+
+### ACL OPT START ###
+                include_eliminate = transform.IncludeOp(
+                    [],
+                    FlatSymbolRefAttr.get("main_type1_eliminate_redundant_transfers"),
+                    transform.FailurePropagationMode.Propagate,
+                    [sequence.bodyTarget],
+                )
+### ACL OPT END ###
+
                 include_legalize = transform.IncludeOp(
                     [],
                     FlatSymbolRefAttr.get("main_type1_legalize"),
@@ -1011,6 +1082,10 @@ class CPUBackend(BaseBackend):
                 main_type1("vectorize_schedule", "vectorize")
                 bufferize_schedule()
                 main_bufferize()
+### ACL OPT START ###
+                eliminate_redundant_transfers_schedule()
+                main_type1("eliminate_redundant_transfers_schedule", "eliminate_redundant_transfers")
+### ACL OPT END ###
                 legalize_schedule()
                 main_type1("legalize_schedule", "legalize")
                 # pipeline_schedule skipped - isMicroKernel not implemented
