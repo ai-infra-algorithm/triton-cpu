@@ -3,8 +3,10 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 namespace mlir {
 namespace triton {
@@ -116,18 +118,70 @@ static bool allocAndCastShapeMatch(memref::AllocOp allocOp,
          allocType.getShape() == castType.getShape();
 }
 
-static bool allocHasReadUsers(memref::AllocOp allocOp) {
-  for (Operation *user : allocOp->getUsers()) {
+static bool linalgOpReadsValue(linalg::LinalgOp linalgOp, Value value) {
+  for (OpOperand *operand : linalgOp.getDpsInputOperands())
+    if (operand->get() == value)
+      return true;
+  return false;
+}
+
+static bool valueHasReadUsers(Value value,
+                              llvm::SmallPtrSetImpl<Value> &seen) {
+  if (!seen.insert(value).second)
+    return false;
+
+  for (Operation *user : value.getUsers()) {
     if (isa<vector::TransferReadOp, memref::LoadOp>(user))
       return true;
-    if (auto sv = dyn_cast<memref::SubViewOp>(user)) {
-      for (Operation *svUser : sv->getUsers()) {
-        if (isa<vector::TransferReadOp, memref::LoadOp>(svUser))
+
+    if (auto copyOp = dyn_cast<memref::CopyOp>(user))
+      if (copyOp.getSource() == value)
+        return true;
+
+    if (auto linalgOp = dyn_cast<linalg::LinalgOp>(user))
+      if (linalgOpReadsValue(linalgOp, value))
+        return true;
+
+    if (auto view = dyn_cast<ViewLikeOpInterface>(user)) {
+      if (view.getViewSource() != value)
+        continue;
+      for (Value result : user->getResults())
+        if (isa<MemRefType>(result.getType()) &&
+            valueHasReadUsers(result, seen))
           return true;
-      }
     }
   }
   return false;
+}
+
+static bool allocHasReadUsers(memref::AllocOp allocOp) {
+  llvm::SmallPtrSet<Value, 8> seen;
+  return valueHasReadUsers(allocOp.getResult(), seen);
+}
+
+static bool subviewCoversMemRefExactly(memref::SubViewOp sv,
+                                       MemRefType memrefType) {
+  ArrayRef<int64_t> memrefShape = memrefType.getShape();
+  ArrayRef<int64_t> staticOffsets = sv.getStaticOffsets();
+  ArrayRef<int64_t> staticSizes = sv.getStaticSizes();
+  ArrayRef<int64_t> staticStrides = sv.getStaticStrides();
+
+  if (staticOffsets.size() != memrefShape.size() ||
+      staticSizes.size() != memrefShape.size() ||
+      staticStrides.size() != memrefShape.size())
+    return false;
+
+  for (unsigned i = 0, e = memrefShape.size(); i < e; ++i) {
+    if (ShapedType::isDynamic(staticOffsets[i]) || staticOffsets[i] != 0)
+      return false;
+    if (ShapedType::isDynamic(staticStrides[i]) || staticStrides[i] != 1)
+      return false;
+    if (ShapedType::isDynamic(staticSizes[i]) ||
+        ShapedType::isDynamic(memrefShape[i]) ||
+        staticSizes[i] != memrefShape[i])
+      return false;
+  }
+  return true;
 }
 
 // 1) EliminateRedundantMemrefCopyPattern
@@ -204,8 +258,18 @@ struct EliminateRedundantLinalgCopyPattern
         copyOp.getOutputs()[0].getDefiningOp<memref::SubViewOp>();
     if (!outputSubview)
       return failure();
-    if (!outputSubview.getSource()
-             .getDefiningOp<memref::ReinterpretCastOp>())
+    auto outputCast = outputSubview.getSource()
+                          .getDefiningOp<memref::ReinterpretCastOp>();
+    if (!outputCast)
+      return failure();
+
+    auto allocType = dyn_cast<MemRefType>(allocOp.getResult().getType());
+    auto outputCastType =
+        dyn_cast<MemRefType>(outputCast.getResult().getType());
+    if (!allocType || !outputCastType)
+      return failure();
+    if (!subviewCoversMemRefExactly(inputSubview, allocType) ||
+        !subviewCoversMemRefExactly(outputSubview, outputCastType))
       return failure();
 
     // 若 alloc 有外部 memref.copy 写入（中转缓冲），跳过不处理
@@ -425,21 +489,6 @@ static bool isIdentityOffsetAndStride(memref::SubViewOp sv) {
   return true;
 }
 
-static bool subviewSizeWithinCast(memref::SubViewOp sv, MemRefType castType) {
-  ArrayRef<int64_t> castShape = castType.getShape();
-  ArrayRef<int64_t> staticSizes = sv.getStaticSizes();
-  unsigned dynIdx = 0;
-  for (unsigned i = 0, e = staticSizes.size(); i < e; ++i) {
-    if (ShapedType::isDynamic(staticSizes[i])) {
-      (void)dynIdx++;
-    } else {
-      if (staticSizes[i] > castShape[i])
-        return false;
-    }
-  }
-  return true;
-}
-
 // 6) EliminateIdentitySubviewOfCastReadPattern
 //    匹配：从 reinterpret_cast 的 subview（偏移全零、步长全一）
 //    读取的 transfer_read
@@ -461,7 +510,7 @@ struct EliminateIdentitySubviewOfCastReadPattern
     auto castType = dyn_cast<MemRefType>(castOp.getResult().getType());
     if (!castType)
       return failure();
-    if (!subviewSizeWithinCast(sv, castType))
+    if (!subviewCoversMemRefExactly(sv, castType))
       return failure();
 
     auto vectorType = readOp.getVectorType();
@@ -497,7 +546,7 @@ struct EliminateIdentitySubviewOfCastWritePattern
     auto castType = dyn_cast<MemRefType>(castOp.getResult().getType());
     if (!castType)
       return failure();
-    if (!subviewSizeWithinCast(sv, castType))
+    if (!subviewCoversMemRefExactly(sv, castType))
       return failure();
 
     auto vectorType = writeOp.getVectorType();
@@ -565,14 +614,22 @@ struct RemoveDeadLinalgCopyPattern
       return failure();
 
     for (Operation *user : allocOp->getUsers()) {
-      if (isa<memref::StoreOp, memref::LoadOp>(user))
-        return failure();
+      if (isa<memref::DeallocOp>(user))
+        continue;
       if (auto tw = dyn_cast<vector::TransferWriteOp>(user)) {
         if (tw.getSource() == allocOp.getResult()) {
           if (!tw.getVector().getDefiningOp<arith::ConstantOp>())
             return failure();
+          continue;
         }
       }
+      if (auto sv = dyn_cast<memref::SubViewOp>(user)) {
+        for (Operation *svUser : sv->getUsers())
+          if (svUser != copyOp.getOperation())
+            return failure();
+        continue;
+      }
+      return failure();
     }
 
     rewriter.eraseOp(copyOp);
