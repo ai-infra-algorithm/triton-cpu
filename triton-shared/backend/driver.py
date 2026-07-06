@@ -187,19 +187,33 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   //    return NULL;
   //  }}
 
-  
+  // ### ACL OPT END ###
+  // CPU launcher 从 Python 接收由 compiler.py 打包的 metadata 元组。
+  // num_threads 用来决定生成的 launcher 是使用固定 OpenMP 线程数，
+  // 还是回退到 omp_get_max_threads()。
   int num_threads = 0;
   if (kernel_metadata && kernel_metadata != Py_None) {{
+    // 保留属性读取路径，作为对象形式 metadata 的兼容兜底；
+    // 当前 CPU backend 实际传入的是元组。
     PyObject *num_threads_attr = PyObject_GetAttrString(kernel_metadata, "num_threads");
     if (num_threads_attr) {{
       if (PyLong_Check(num_threads_attr))
         num_threads = PyLong_AsLong(num_threads_attr);
       Py_DECREF(num_threads_attr);
     }} else {{
-      PyErr_Clear(); // Avoid leaving a lingering Python exception
+      PyErr_Clear(); // 避免留下未处理的 Python 异常
+    }}
+    // 当前 metadata 是 tuple；第 7 位对应 pack_metadata() 写入的
+    // metadata.num_threads。如果不读取这个位置，num_threads 会保持 0，
+    // 显式单线程启动会错误地走默认多线程路径。
+    if (PyTuple_Check(kernel_metadata) && PyTuple_Size(kernel_metadata) > 7) {{
+      PyObject *num_threads_item = PyTuple_GetItem(kernel_metadata, 7);
+      if (num_threads_item && PyLong_Check(num_threads_item))
+        num_threads = PyLong_AsLong(num_threads_item);
     }}
   }}
   
+  // ### ACL OPT END ###
   
   
   // extract launch metadata
@@ -547,8 +561,10 @@ class CPUDriver(DriverBase):
                 self.data = data
                 self.dtype = data.dtype
 
-            def data_ptr(self):
-                return self.data.ctypes.data
+    def data_ptr(self):
+        if hasattr(self.data, "data_ptr"):
+         return self.data.data_ptr()
+        return self.data.ctypes.data
 
         @triton.jit
         def clear_kernel(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr, TILE_SIZE: tl.constexpr):

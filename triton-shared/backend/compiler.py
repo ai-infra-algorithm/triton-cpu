@@ -193,8 +193,14 @@ class CPUBackend(BaseBackend):
             metadata.cluster_dims[0],
             metadata.cluster_dims[1],
             metadata.cluster_dims[2],
-            metadata.name
-        )
+            metadata.name,
+                        # 将 num_threads 固定放在 metadata 元组的第 7 位。
+                        # 生成的 CPU launcher 会读取这个位置，用来区分显式单线程启动
+                        # 和默认 OpenMP 多线程启动路径。
+                        metadata.num_threads,
+                    )
+                # ### ACL OPT END ###
+        
 
     # Our compilation pipeline isn't in python like nvidia or amd, no need to load
     # dialects. See `triton_shared.cc`

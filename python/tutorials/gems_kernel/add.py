@@ -161,7 +161,7 @@ if __name__ == "__main__":
     @triton.testing.perf_report(
         triton.testing.Benchmark(
             x_names=["N"],
-            x_vals=[1024 * i for i in range(21, 30)],
+            x_vals=[1024 * i for i in range(1, 21)],
             line_arg='provider',
             line_vals=LINE_VALS,
             line_names=LINE_NAMES,
@@ -177,7 +177,7 @@ if __name__ == "__main__":
         quantiles = [0.5, 0.2, 0.8]
         if provider == 'triton-cpu':
             ms, min_ms, max_ms = triton.testing.do_bench(
-                lambda: add(a, b, alpha=alpha), quantiles=quantiles)
+                lambda: add(a, b, alpha=alpha), quantiles=quantiles, measure_time_with_hooks=True)
         elif provider == 'torch-cpu-native':
             ms, min_ms, max_ms = triton.testing.do_bench(
                 lambda: torch.add(a, b, alpha=alpha), quantiles=quantiles)

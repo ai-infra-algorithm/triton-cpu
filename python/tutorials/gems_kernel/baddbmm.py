@@ -203,7 +203,7 @@ if __name__ == "__main__":
             ms, min_ms, max_ms = triton.testing.do_bench(lambda: torch.baddbmm(bias, A, B), quantiles=quantiles)
         elif provider == 'triton-cpu':
             ms, min_ms, max_ms = triton.testing.do_bench(lambda: baddbmm(bias, A, B),
-                                                         quantiles=quantiles)
+                                                         quantiles=quantiles, measure_time_with_hooks=True)
         # FLOPs: batch * (2*M*N*K for matmul + 3*M*N for alpha*result + beta*bias + add)
         perf = lambda ms: batch * (2 * M * N * K + 3 * M * N) * 1e-9 / (ms * 1e-3)
         return perf(ms), perf(max_ms), perf(min_ms)

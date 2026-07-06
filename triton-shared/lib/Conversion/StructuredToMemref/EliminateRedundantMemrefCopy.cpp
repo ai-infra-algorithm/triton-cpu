@@ -1,7 +1,9 @@
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
@@ -131,7 +133,8 @@ static bool valueHasReadUsers(Value value,
     return false;
 
   for (Operation *user : value.getUsers()) {
-    if (isa<vector::TransferReadOp, memref::LoadOp>(user))
+    if (isa<vector::TransferReadOp, memref::LoadOp,
+            bufferization::ToTensorOp>(user))
       return true;
 
     if (auto copyOp = dyn_cast<memref::CopyOp>(user))
@@ -221,6 +224,10 @@ struct EliminateRedundantMemrefCopyPattern
         break;
     }
     if (!srcSubview)
+      return failure();
+
+    DominanceInfo dominance;
+    if (!dominance.dominates(srcSubview.getResult(), readOp.getOperation()))
       return failure();
 
     auto vectorType = readOp.getVectorType();

@@ -172,7 +172,7 @@ if __name__ == "__main__":
         quantiles = [0.5, 0.2, 0.8]
         if provider == 'triton-cpu':
             ms, min_ms, max_ms = triton.testing.do_bench(
-                lambda: sub(a, b, alpha=alpha), quantiles=quantiles)
+                lambda: sub(a, b, alpha=alpha), quantiles=quantiles, measure_time_with_hooks=True)
         elif provider == 'torch-cpu-native':
             ms, min_ms, max_ms = triton.testing.do_bench(
                 lambda: torch.sub(a, b, alpha=alpha), quantiles=quantiles)
