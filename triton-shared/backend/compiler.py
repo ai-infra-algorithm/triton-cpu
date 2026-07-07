@@ -12,6 +12,7 @@ import subprocess
 import functools
 import textwrap
 import time
+import warnings
 from pathlib import Path
 from mlir.ir import *
 from mlir.dialects import transform
@@ -19,10 +20,25 @@ from mlir.dialects import pdl
 from mlir.dialects.transform import pdl as transform_pdl
 from mlir.dialects.transform import structured, loop, vector, bufferization, tensor
 
-## Use SME/SVE even if the CPU does not support it. Will result in a crash but will generate the binary
-FORCE_SME = False
-FORCE_SVE = False
 ENABLE_FALLBACK = False
+
+def _armpl_is_available() -> bool:
+    """Return True if ArmPL is available on this system."""
+    try:
+        import ctypes
+        candidates = ["libarmpl_lp64.so", "libarmpl.so", "libarmpl_lp64_mp.so"]
+        armpl_dir = os.environ.get("ARMPL_DIR", "")
+        if armpl_dir:
+            candidates = [os.path.join(armpl_dir, "lib", n) for n in candidates] + candidates
+        for name in candidates:
+            try:
+                ctypes.CDLL(name)
+                return True
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return False
 
 def _get_triton_shared_opt_path() -> str:
     path = os.getenv("TRITON_SHARED_OPT_PATH", "")
@@ -55,7 +71,7 @@ def _extract_kernel_tag_from_ir(ir_text: str) -> str:
     m = re.search(r'sym_name\s*=\s*"([^"]+)"', ir_text)
     if m:
         return _sanitize_dump_component(m.group(1))
-    m = re.search(r'@([A-Za-z_.$][A-Za-z0-9_.$]*)\s*\(', ir_text)
+    m = re.search(r'@([A-Za-z_.$][A-Za-z0-9_.$]*kernel[A-Za-z0-9_.$]*)\s*\(', ir_text)
     if m:
         return _sanitize_dump_component(m.group(1))
     return "unknown"
@@ -92,7 +108,7 @@ class CPUOptions:
     debug: bool = False
     arch: str = None
     num_warps: int = 0
-    num_threads: int = 1
+    num_threads: int = 0
     num_ctas: int = 0
     num_stages: int = 1
     num_buffers_warp_spec: int = 0
@@ -127,17 +143,35 @@ class CPUOptions:
 class CPUBackend(BaseBackend):
     binary_ext = 'obj'
 
+    # Class-level caches so expensive LLVM introspection and subprocess SVE
+    # detection only run once per process, not on every kernel invocation.
+    _cpu_features_cache = None
+    _cpu_arch_cache = None
+    _sve_vscale_cache = None
+    _sve_vscale_detected = False
+
     @staticmethod
     def supports_target(target: GPUTarget):
         return target.backend == 'cpu'
 
     def __init__(self, target: GPUTarget) -> None:
         super().__init__(target)
-        self.cpu_features = llvm.get_cpu_features()
-        self.cpu_arch = llvm.get_cpu_tripple().split("-")[0]
+        # Cache get_cpu_features() - it calls into LLVM and costs ~150µs on aarch64.
+        if CPUBackend._cpu_features_cache is None:
+            CPUBackend._cpu_features_cache = llvm.get_cpu_features()
+            CPUBackend._cpu_arch_cache = llvm.get_cpu_tripple().split("-")[0]
+        self.cpu_features = CPUBackend._cpu_features_cache
+        self.cpu_arch = CPUBackend._cpu_arch_cache
         # Only detect vscale on aarch64 with SVE; None means SVE unused
+        # Use class-level cache to avoid re-running the subprocess on every call.
         if self.cpu_arch == "aarch64" and "sve" in self.cpu_features:
-            self.sve_vscale = self._detect_sve_vscale()
+            # _detect_sve_vscale() is an expensive call that runs a subprocess and costs 39 ms,
+            # so we only want to do it once and cache the result.
+            # We also want to be able to force SVE on or off for testing purposes, even if the hardware does or doesn't support it.
+            if not CPUBackend._sve_vscale_detected:
+                CPUBackend._sve_vscale_cache = self._detect_sve_vscale()
+                CPUBackend._sve_vscale_detected = True
+            self.sve_vscale = CPUBackend._sve_vscale_cache
         else:
             self.sve_vscale = None
 
@@ -194,13 +228,8 @@ class CPUBackend(BaseBackend):
             metadata.cluster_dims[1],
             metadata.cluster_dims[2],
             metadata.name,
-                        # 将 num_threads 固定放在 metadata 元组的第 7 位。
-                        # 生成的 CPU launcher 会读取这个位置，用来区分显式单线程启动
-                        # 和默认 OpenMP 多线程启动路径。
-                        metadata.num_threads,
-                    )
-                # ### ACL OPT END ###
-        
+            metadata.num_threads,  # index 7: read by the CPU launcher C extension
+        )
 
     # Our compilation pipeline isn't in python like nvidia or amd, no need to load
     # dialects. See `triton_shared.cc`
@@ -238,11 +267,14 @@ class CPUBackend(BaseBackend):
             _dump_ir_if_needed(kernel_debug_dir, [src_path])
             triton_shared_opt_path = _get_triton_shared_opt_path()
             try:
+                cmd = [triton_shared_opt_path, src_path, "--triton-to-linalg-experimental"]
+                if _armpl_is_available():
+                    cmd.append("--triton-to-linalg-experimental=enable-armpl=true")
                 # If mlir dump is enabled, pass option --mlir-print-ir-after-all to triton-shared
                 if os.environ.get("MLIR_ENABLE_DUMP", "0") == "1":
-                    subprocess.check_call([triton_shared_opt_path, src_path, "--triton-to-linalg-experimental", "--mlir-print-ir-after-all", "-o", dst_path])
-                else:
-                    subprocess.check_call([triton_shared_opt_path, src_path, "--triton-to-linalg-experimental", "-o", dst_path])
+                    cmd.append("--mlir-print-ir-after-all")
+                cmd.extend(["-o", dst_path])
+                subprocess.check_call(cmd)
                 return Path(dst_path).read_text()
             except subprocess.CalledProcessError as e:
                 if ENABLE_FALLBACK:
@@ -255,6 +287,54 @@ class CPUBackend(BaseBackend):
 
 
     def _sve_transform(self, src: str) -> str:
+        def linalg_opts():
+            """Apply linalg-level optimizations before tiling."""
+            any_op = transform.AnyOpType.get()
+            seq = transform.NamedSequenceOp(
+                "linalg_opts", [any_op], [],
+                arg_attrs=[{"transform.readonly": UnitAttr.get()}],
+            )
+            with InsertionPoint(seq.body):
+                funcs = structured.MatchOp.match_op_names(
+                    transform.AnyOpType.get(),
+                    seq.bodyTarget,
+                    ["func.func"]
+                )
+
+                # EW fusion needs to happen BEFORE `linalg_erase_unnecessary_inputs` to avoid correctness issues. e.g.
+                # FlagGems/tests/test_reduction_ops.py::test_accuracy_cross_entropy_loss_indices[dtype0-True-mean-1--100-shape2]
+                # TODO: Follow-up https://github.com/llvm/llvm-project/issues/154290
+                fused = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    funcs.result,
+                    "linalg-fuse-elementwise-ops",
+                )
+
+                # linalg_fold_add_into_dest requires specialised linalg.add but linalg-fuse-ew dont
+                specialized = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    fused.result,
+                    "linalg-specialize-generic-ops",
+                )
+
+                with InsertionPoint(transform.ApplyPatternsOp(specialized).patterns):
+                    structured.apply_patterns_linalg_fold_add_into_dest()
+
+                # Flatten ew ops to 1D for more efficient tiling.
+                # TODO: requires LLVM change to support linalgs with broadcasted inputs
+                # e.g. FlagGems/tests/test_reduction_ops.py::test_accuracy_cross_entropy_loss_indices[dtype0-True-mean-1--100-shape2]
+                # linalgs = structured.MatchOp.__base__(
+                #     any_op,
+                #     fused,
+                #     interface=structured.MatchInterfaceEnum.LinalgOp,
+                # )
+                # structured.FlattenElementwiseLinalgOp(any_op, linalgs.result)
+                transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    specialized.result,
+                    "canonicalize",
+                )
+                transform.YieldOp()
 
         def main_type1(include, name):
             sequence = transform.NamedSequenceOp(
@@ -453,7 +533,7 @@ class CPUBackend(BaseBackend):
                     interchange=Attribute.parse("[0, 2, 1]"),
                 )
 
-                #_tile = 4 * self.sve_vscale
+                _tile = 8 * self.sve_vscale
                 tiled2 = structured.TileUsingForOp(
                     tiled1.results[0],
                     sizes=[8, 32, 8],
@@ -994,7 +1074,14 @@ class CPUBackend(BaseBackend):
             )
                 
             with InsertionPoint(sequence.body):
-                    
+                # Apply pre-tiling linalg optimizations
+                opts = transform.IncludeOp(
+                    [],
+                    FlatSymbolRefAttr.get("linalg_opts"),
+                    transform.FailurePropagationMode.Suppress, # Flatten ew can emit failures for non-linalg ew ops, expected
+                    [sequence.bodyTarget],
+                )
+
                 include2 = transform.IncludeOp(
                     [],
                     FlatSymbolRefAttr.get("main_type1_contraction"),
@@ -1082,6 +1169,7 @@ class CPUBackend(BaseBackend):
             mod.operation.attributes["transform.with_named_sequence"] = UnitAttr.get()
             
             with InsertionPoint(mod.body):
+                linalg_opts()
                 contraction_schedule()
                 main_type1("contraction_schedule", "contraction")
                 vectorize_schedule()
@@ -1107,55 +1195,405 @@ class CPUBackend(BaseBackend):
 
 
     def _sme_transform(self, src: str) -> str:
+        # TODO: share with SVE transform.
+        has_bf16_matmul = re.search(
+            r"\blinalg\.(?:batch_)?matmul\b[\s\S]*?xbf16\b",
+            src,
+        ) is not None
 
-        def step1():
+        def linalg_opts():
+            """Apply linalg-level optimizations before tiling."""
+            any_op = transform.AnyOpType.get()
+            seq = transform.NamedSequenceOp(
+                "linalg_opts", [any_op], [any_op],
+                arg_attrs=[{"transform.readonly": UnitAttr.get()}],
+            )
+            with InsertionPoint(seq.body):
+                funcs = structured.MatchOp.match_op_names(
+                    transform.AnyOpType.get(),
+                    seq.bodyTarget,
+                    ["func.func"]
+                )
+                # EW fusion needs to happen BEFORE `linalg_erase_unnecessary_inputs` to avoid correctness issues. e.g.
+                # FlagGems/tests/test_reduction_ops.py::test_accuracy_cross_entropy_loss_indices[dtype0-True-mean-1--100-shape2]
+                # TODO: Follow-up https://github.com/llvm/llvm-project/issues/154290
+                fused = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    funcs.result,
+                    "linalg-fuse-elementwise-ops",
+                )
+
+                # linalg_fold_add_into_dest requires specialised linalg.add but linalg-fuse-ew dont
+                specialized = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    fused.result,
+                    "linalg-specialize-generic-ops",
+                )
+                with InsertionPoint(transform.ApplyPatternsOp(specialized).patterns):
+                    structured.apply_patterns_linalg_fold_add_into_dest()
+
+                # Flatten ew ops to 1D for more efficient tiling.
+                # TODO: requires LLVM change to support linalgs with broadcasted inputs
+                # e.g. FlagGems/tests/test_reduction_ops.py::test_accuracy_cross_entropy_loss_indices[dtype0-True-mean-1--100-shape2]
+                # linalgs = structured.MatchOp.__base__(
+                #     any_op,
+                #     fused,
+                #     interface=structured.MatchInterfaceEnum.LinalgOp,
+                # )
+                # structured.FlattenElementwiseLinalgOp(any_op, linalgs.result)
+                transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    specialized.result,
+                    "canonicalize",
+                )
+                transform.YieldOp([seq.bodyTarget])
+
+        def match_structured_operand_bitwidth(
+            struct,
+            operand_op_name,
+            position,
+            expected_bitwidth,
+            predicate=transform.MatchCmpIPredicate.eq,
+        ):
+            any_value = transform.AnyValueType.get()
+            i64_type = IntegerType.get_signless(64)
+            param_i64_type = transform.ParamType.get(i64_type)
+            attrs = {"raw_position_list": DenseI64ArrayAttr.get([position])}
+            operand = Operation.create(
+                operand_op_name,
+                results=[any_value],
+                operands=[struct],
+                attributes=attrs,
+            ).results[0]
+            operand_bw = Operation.create(
+                "transform.match.structured.elemental_bitwidth",
+                results=[param_i64_type],
+                operands=[operand],
+            ).results[0]
+            bw_ref = transform.ParamConstantOp(
+                param_i64_type,
+                IntegerAttr.get(i64_type, expected_bitwidth),
+            ).param
+            transform.MatchParamCmpIOp(operand_bw, bw_ref, predicate)
+
+        def match_structured_contraction_body(struct, elem_op_name, reduction_op_name):
+            # The transform dialect contraction matcher requires both ops.
+            Operation.create(
+                "transform.match.structured.body",
+                operands=[struct],
+                attributes={
+                    "contraction": ArrayAttr.get(
+                        [
+                            StringAttr.get(elem_op_name),
+                            StringAttr.get(reduction_op_name),
+                        ]
+                    )
+                },
+            )
+
+        def add_matmul_precision_constraints(struct, input_bitwidth, init_bitwidth):
+            for position in [0, 1]:
+                match_structured_operand_bitwidth(
+                    struct,
+                    "transform.match.structured.input",
+                    position,
+                    input_bitwidth,
+                )
+            match_structured_operand_bitwidth(
+                struct,
+                "transform.match.structured.init",
+                0,
+                init_bitwidth,
+            )
+
+        def make_matmul_matcher_sequence(name, add_constraints):
+            any_op = transform.AnyOpType.get()
+            seq = transform.NamedSequenceOp(
+                name,
+                [any_op],
+                [any_op],
+                arg_attrs=[{"transform.readonly": UnitAttr.get()}],
+            )
+            with InsertionPoint(seq.body):
+                candidate = seq.body.arguments[0]
+                match_op = Operation.create(
+                    "transform.match.structured",
+                    results=[any_op], operands=[candidate],
+                    attributes={
+                        "failure_propagation_mode": IntegerAttr.get(
+                            IntegerType.get_signless(32),
+                            int(transform.FailurePropagationMode.Propagate),
+                        ),
+                    },
+                    regions=1,
+                )
+                body = match_op.regions[0].blocks.append(any_op)
+                struct = body.arguments[0]
+                with InsertionPoint(body):
+                    transform.match_operation_name(
+                        candidate,
+                        ["linalg.matmul_transpose_a"],
+                    )
+                    add_constraints(struct)
+                    Operation.create(
+                        "transform.match.structured.yield",
+                        operands=[struct],
+                    )
+
+                transform.YieldOp([match_op.results[0]])
+            return name
+
+        def make_regular_matmul_matcher(bitwidth):
+            """Creates a matcher for regular SME matmuls by output bitwidth."""
+            def add_constraints(struct):
+                match_structured_operand_bitwidth(
+                    struct,
+                    "transform.match.structured.init",
+                    0,
+                    bitwidth,
+                )
+
+            return make_matmul_matcher_sequence(
+                f"matmul_f{bitwidth}_matcher",
+                add_constraints,
+            )
+
+        def make_i8_to_i32_matmul_matcher():
+            """Creates the int8-to-int32 matcher for SME widening MOPA."""
+            def add_i8_constraints(struct):
+                match_structured_contraction_body(
+                    struct,
+                    "arith.muli",
+                    "arith.addi",
+                )
+                add_matmul_precision_constraints(struct, 8, 32)
+
+            return make_matmul_matcher_sequence(
+                "matmul_i8_to_i32_matcher",
+                add_i8_constraints,
+            )
+
+        def make_f16_to_f32_matmul_matcher():
+            """Creates the f16-to-f32 matcher for SME widening MOPA."""
+            def add_f16_constraints(struct):
+                match_structured_contraction_body(
+                    struct,
+                    "arith.mulf",
+                    "arith.addf",
+                )
+                add_matmul_precision_constraints(struct, 16, 32)
+
+            return make_matmul_matcher_sequence(
+                "matmul_f16_to_f32_matcher",
+                add_f16_constraints,
+            )
+
+        def make_f8_to_f32_matmul_matcher():
+            """Creates the f8-to-f32 matcher for the unsupported SME path."""
+            def add_f8_constraints(struct):
+                match_structured_contraction_body(
+                    struct,
+                    "arith.mulf",
+                    "arith.addf",
+                )
+                add_matmul_precision_constraints(struct, 8, 32)
+
+            return make_matmul_matcher_sequence(
+                "matmul_f8_to_f32_matcher",
+                add_f8_constraints,
+            )
+
+        def make_skip_matmul_action():
+            """Create a no-op action for matmuls that must avoid SME tiling."""
+            any_op_type = transform.AnyOpType.get()
             sequence = transform.NamedSequenceOp(
-                "__step1",
+                "__skip_matmul",
+                [any_op_type],
+                [],
+                arg_attrs=[{"transform.consumed": UnitAttr.get()}],
+            )
+            with InsertionPoint(sequence.body):
+                transform.YieldOp([])
+            return "__skip_matmul"
+
+        def make_tile_matmul_for_bitwidth_action(bitwidth, reduction_tile_size=1):
+            """Create a tiling sequence for a specific bitwidth."""
+            VL = 128 // bitwidth
+            any_op_type = transform.AnyOpType.get()
+            for_op_type = transform.OperationType.get("scf.for")
+            name = f"__tile_matmul_{bitwidth}bit"
+            if reduction_tile_size != 1:
+                name = f"{name}_k{reduction_tile_size}"
+            sequence = transform.NamedSequenceOp(
+                name,
+                [any_op_type],
+                [],
+                arg_attrs=[{"transform.consumed": UnitAttr.get()}],
+            )
+            with InsertionPoint(sequence.body):
+                # Apply SVL-aware tiling. The constant [16] allows the usage of all
+                # available zaTiles for a given element type. Tiling by SVLxSVLxnbTiles=
+                # [vscale x VL] x [vscale x 128 / bitwidth x bitwidth / 8] = [VL] x [16]
+                tiled = structured.TileUsingForOp(
+                    sequence.bodyTarget,
+                    sizes=[[VL], [16], reduction_tile_size],
+                    interchange=[0, 1, 2]
+                )
+                # Peel each loop from innermost to outermost
+                # TODO: Consider peeling the K loop to avoid unnecessary masking.
+                loops = tiled.results[1:-1]  # Skip the tiled op and the innermost/K loop.
+                for l in reversed(loops):
+                    castedLoop = transform.CastOp(for_op_type, l)
+                    outermost_peeled, remainder = loop.LoopPeelOp(for_op_type, for_op_type, castedLoop.result).results
+                # After peeling, matmuls in both the peeled loop and the remainder 
+                m_peeled = structured.MatchOp.match_op_names(
+                    transform.AnyOpType.get(),
+                    outermost_peeled,
+                    ["linalg.matmul_transpose_a"],
+                )
+                structured.VectorizeOp(
+                    m_peeled.result, [[VL], [16], reduction_tile_size]
+                )
+                m_remainder = structured.MatchOp.match_op_names(
+                    transform.AnyOpType.get(),
+                    remainder,
+                    ["linalg.matmul_transpose_a"],
+                )
+                structured.VectorizeOp(
+                    m_remainder.result, [[VL], [16], reduction_tile_size]
+                )
+                transform.YieldOp([])
+            return name
+
+        def tile_batch_matmul_sme():
+            any_op_type = transform.AnyOpType.get()
+            func_type = transform.OperationType.get("func.func")
+            sequence = transform.NamedSequenceOp(
+                "__tile_batch_matmul_sme",
+                [any_op_type],
+                [any_op_type],
+                arg_attrs=[{"transform.readonly": UnitAttr.get()}],
+            )
+            with InsertionPoint(sequence.body):
+                batch_matmuls = structured.MatchOp.match_op_names(
+                    any_op_type,
+                    sequence.bodyTarget,
+                    ["linalg.batch_matmul"],
+                )
+                parent = transform.GetParentOp(any_op_type, batch_matmuls.result, deduplicate=True)
+                parent_func = transform.CastOp(func_type, parent)
+                structured.TileUsingForOp(
+                    batch_matmuls.result,
+                    sizes=[1, 0, 0, 0],
+                    interchange=[0, 1, 2, 3],
+                )
+                transform.ApplyRegisteredPassOp(
+                    func_type,
+                    parent_func.result,
+                    "test-linalg-rank-reduce-contraction-ops",
+                )
+                transform.YieldOp([sequence.bodyTarget])
+
+        def apply_matmul_match_actions(root, matcher_list, action_list):
+            any_op = transform.AnyOpType.get()
+            matmuls = structured.MatchOp.match_op_names(
+                any_op,
+                root,
+                ["linalg.matmul"],
+            )
+            transposed_mm = structured.TransposeMatmulOp(any_op, matmuls)
+            # ForeachMatchOp iterates over elements strictly IN the target handle.
+            matmul_parents = transform.GetParentOp(
+                any_op,
+                transposed_mm,
+                deduplicate=True,
+            )
+            transform.ForeachMatchOp(
+                any_op, [], matmul_parents, [],
+                ArrayAttr.get(matcher_list),
+                ArrayAttr.get(action_list),
+            )
+
+        def tile_matmul_sme():
+            any_op = transform.AnyOpType.get()
+            matcher_list = []
+            action_list = []
+            int8_matmul_matcher_name = make_i8_to_i32_matmul_matcher()
+            int8_tile_action = make_tile_matmul_for_bitwidth_action(
+                32,
+                reduction_tile_size=4,
+            )
+            matcher_list.append(FlatSymbolRefAttr.get(int8_matmul_matcher_name))
+            action_list.append(FlatSymbolRefAttr.get(int8_tile_action))
+
+            # The transform matcher can distinguish 16-bit floating inputs but
+            # not f16 from bf16. Keep bf16 on the regular path until LLVM can
+            # select the bf16 interleave generated by BFMOPA lowering.
+            if not has_bf16_matmul:
+                f16_matmul_matcher_name = make_f16_to_f32_matmul_matcher()
+                f16_tile_action = make_tile_matmul_for_bitwidth_action(
+                    32,
+                    reduction_tile_size=2,
+                )
+                matcher_list.append(FlatSymbolRefAttr.get(f16_matmul_matcher_name))
+                action_list.append(FlatSymbolRefAttr.get(f16_tile_action))
+
+            f8_matmul_matcher_name = make_f8_to_f32_matmul_matcher()
+            skip_matmul_action = make_skip_matmul_action()
+            matcher_list.append(FlatSymbolRefAttr.get(f8_matmul_matcher_name))
+            action_list.append(FlatSymbolRefAttr.get(skip_matmul_action))
+
+            for bitwidth in [16, 32, 64]:
+                matmul_matcher_name = make_regular_matmul_matcher(bitwidth)
+                tile_action = make_tile_matmul_for_bitwidth_action(bitwidth)
+                matcher_list.append(FlatSymbolRefAttr.get(matmul_matcher_name))
+                action_list.append(FlatSymbolRefAttr.get(tile_action))
+
+            seq = transform.NamedSequenceOp(
+                "__tile_and_vec_sme", [any_op], [any_op],
+                arg_attrs=[{"transform.readonly": UnitAttr.get()}],
+            )
+            with InsertionPoint(seq.body):
+                apply_matmul_match_actions(seq.bodyTarget, matcher_list, action_list)
+                # cleaned = apply_cleanup(module.updated, run_vector_hoists=True)
+                transform.YieldOp([seq.bodyTarget])
+
+        def bufferize_schedule():
+            sequence = transform.NamedSequenceOp(
+                "__bufferize_schedule",
                 [transform.AnyOpType.get()],
                 [transform.AnyOpType.get()],
                 arg_attrs = [{"transform.consumed": UnitAttr.get()}],
             )
                 
             with InsertionPoint(sequence.body):
-
-                ## get matmul
-                matmuls = structured.MatchOp.match_op_names(
-                    sequence.bodyTarget,
-                    ["linalg.matmul"]
-                )
-                
-                # Step 1: Tile for size [4] x [4], which corresponds to SVLs x SVLs, where
-                # SVLs is the number of 32-bit elements in a vector of SVL bits.
-                tiled = structured.TileUsingForOp(matmuls.result, sizes=[[4],[4],1])
-                # Step 2: Vectorize.
-                structured.VectorizeOp(tiled.results[0], [[4], [4], 1])
-                # Step 3: Bufferize ahead of TransferReadDropUnitDimsPattern, which
-                # currently only supports memrefs.
                 buff = bufferization.OneShotBufferizeOp(
-                    sequence.bodyTarget, bufferize_function_boundaries=True)
-                ## get the funcs
+                    sequence.bodyTarget, bufferize_function_boundaries=True,
+                    allow_return_allocs_from_loops=True,
+                    )
+
                 funcs = structured.MatchOp.match_op_names(
                     transform.AnyOpType.get(),
                     buff.result,
-                    ["func.func"]
+                    ["func.func"],
                 )
 
-                l = transform.ApplyRegisteredPassOp(
+                linalg2loops = transform.ApplyRegisteredPassOp(
                     transform.OperationType.get("func.func"),
                     funcs.result,
                     "convert-linalg-to-loops",
                 )
 
-                # Step 4: Lower vector.multi_reduction to vector.contract (+ some helpful patterns).
-                with InsertionPoint(transform.ApplyPatternsOp(l).patterns):
+                # Lower vector.multi_reduction to vector.contract (+ some helpful patterns).
+                with InsertionPoint(transform.ApplyPatternsOp(linalg2loops).patterns):
                     vector.ApplyLowerMaskedTransfersPatternsOp()
                     vector.ApplyTransferPermutationPatternsOp()
                     vector.ApplyVectorReductionToContractPatternsOp()
 
-                # Step 5: Lower vector.contract to vector.outerproduct. Also drop unit
+                # Lower vector.contract to vector.outerproduct. Also drop unit
                 # dims, specifically to prevent vector.transfer_read of vector<[4]x1xf32>,
                 # which can't be lowered in generic path.
-                with InsertionPoint(transform.ApplyPatternsOp(l).patterns):
+                with InsertionPoint(transform.ApplyPatternsOp(linalg2loops).patterns):
                     vector.ApplyCastAwayVectorLeadingOneDimPatternsOp()
                     tensor.ApplyFoldTensorSubsetOpsIntoVectorTransfersPatternsOp()
                     vector.ApplyLowerContractionPatternsOp(lowering_strategy=vector.VectorContractLowering.OuterProduct)
@@ -1176,110 +1614,141 @@ class CPUBackend(BaseBackend):
                     all_loops.result,
                 )
 
-                transform.YieldOp([buff.result])
+                dealloced = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    buff.result,
+                    "buffer-deallocation-pipeline",
+                )
+                converted = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(),
+                    dealloced.result,
+                    "convert-bufferization-to-memref",
+                )
+                transform.YieldOp([converted.result])
  
         def arm_sme_lowering_schedule():
             sequence = transform.NamedSequenceOp(
                 "__arm_sme_lowering_schedule",
                 [transform.AnyOpType.get()],
                 [transform.AnyOpType.get()],
-                arg_attrs = [{"transform.readonly": UnitAttr.get()}],
+                arg_attrs = [{"transform.consumed": UnitAttr.get()}],
             )
             with InsertionPoint(sequence.body):
-                result = transform.lower_to_arm_sme(
+                transform.lower_to_arm_sme(
                     sequence.bodyTarget,
                 )
-                transform.YieldOp([sequence.bodyTarget])
+                # Fuse integer outerproducts into SME widening MOPA operations.
+                funcs = structured.MatchOp.match_op_names(
+                    transform.OperationType.get("func.func"),
+                    sequence.bodyTarget,
+                    ["func.func"],
+                )
+                transform.ApplyRegisteredPassOp(
+                    transform.OperationType.get("func.func"),
+                    funcs.result,
+                    "arm-sme-outer-product-fusion",
+                )
+                res = cleanup_schedule(sequence.bodyTarget)
+                transform.YieldOp([res])
 
         def lower_to_llvm():
             sequence = transform.NamedSequenceOp(
-                "__lower_to_llvm",
+                "__lower_to_llvm_schedule",
                 [transform.AnyOpType.get()],
                 [transform.AnyOpType.get()],
-                arg_attrs = [{"transform.readonly": UnitAttr.get()}],
+                arg_attrs = [{"transform.consumed": UnitAttr.get()}],
             )
             with InsertionPoint(sequence.body):
-                result = transform.lower_to_llvm_new(
+                transform.lower_to_llvm_new(
                     sequence.bodyTarget,
                     enable_arm_sve=True,
                     enable_index_optimizations=True,
                     vscale_range=0,
                 )
-                transform.YieldOp([sequence.bodyTarget])
-                    
-        def step2(include, name):
-            sequence = transform.NamedSequenceOp(
-                "__step2_" + name,
-                [transform.AnyOpType.get()],
-                [],
-                arg_attrs = [{"transform.readonly": UnitAttr.get()}],
+                res = cleanup_schedule(sequence.bodyTarget)
+                transform.YieldOp([res])
+
+        def cleanup_schedule(target):
+            cse = transform.ApplyRegisteredPassOp(
+                transform.AnyOpType.get(),
+                target,
+                "cse",
             )
+
+            with InsertionPoint(transform.ApplyPatternsOp(cse).patterns):
+                structured.apply_patterns_linalg_tiling_canonicalization()
+                loop.apply_patterns_scf_for_loop_canonicalization()
+
+            looplike = structured.MatchOp.__base__(
+                transform.AnyOpType.get(),
+                cse.result,
+                interface=structured.MatchInterfaceEnum.LoopLikeInterface
+            )
+
+            transform.apply_licm(
+                looplike.result,
+            )
+
+            funcs = structured.MatchOp.match_op_names(
+                transform.AnyOpType.get(),
+                cse.result,
+                ["func.func"]
+            )
+
+            a = transform.structured.HoistRedundantVectorTransfersOp(
+                transform.AnyOpType.get(),
+                funcs.result,
+            )
+
+            b = transform.structured.HoistRedundantVectorBroadcastsOp(
+                transform.AnyOpType.get(),
+                a.result,
+            )
+
+            transform.ApplyRegisteredPassOp(
+                transform.AnyOpType.get(),
+                b.result,
+                "canonicalize",
+            )
+            return cse.result
+
+        def vector_lowering():
+            sequence = transform.NamedSequenceOp(
+                "__vector_lowering_schedule",
+                [transform.AnyOpType.get()],
+                [transform.AnyOpType.get()],
+                arg_attrs = [{"transform.consumed": UnitAttr.get()}],
+            )
+
             with InsertionPoint(sequence.body):
-                ## get all funcs
                 funcs = structured.MatchOp.match_op_names(
-                    transform.AnyOpType.get(),
                     sequence.bodyTarget,
-                    ["func.func"]
+                    ["func.func"],
                 )
-                ## get parent op
-                p = transform.get_parent_op(
-                    transform.AnyOpType.get(),
-                    funcs.result, 
-                    deduplicate=True,
-                )
-                ## include
-                sme = transform.IncludeOp(
-                    [transform.AnyOpType.get()],
-                    include,
-                    transform.FailurePropagationMode.Propagate,
-                    [p],
-                )
-                
-                ## cse
+                with InsertionPoint(transform.ApplyPatternsOp(funcs.result).patterns):
+                    # Lower potention multireduction before contration patters to avoid missing lowering opportunities after vector reduction to contract patterns.
+                    vector.ApplyLowerMultiReductionPatternsOp(lowering_strategy=vector.VectorMultiReductionLowering.InnerReduction)
+                    vector.ApplyLowerContractionPatternsOp(lowering_strategy=vector.VectorContractLowering.OuterProduct)
+                    vector.ApplyTransferPermutationPatternsOp()
+                    # Repeat lowerMultiReduction in case lowerContraction generated some multi reductions.
+                    vector.ApplyLowerMultiReductionPatternsOp(lowering_strategy=vector.VectorMultiReductionLowering.InnerReduction)
+                    vector.ApplySplitTransferFullPartialPatternsOp(split_transfer_strategy=vector.VectorTransferSplit.VectorTransfer)
+                    vector.ApplyLowerTransferPatternsOp()
+                    # TODO: Check if full unroll false is still necessary with tiling.
+                    vector.ApplyTransferToScfPatternsOp(full_unroll=True)
+                    vector.ApplyLowerShapeCastPatternsOp()
+                    # TODO: CHECK if we still need that lowering strategy once we have auto tiling.
+                    vector.ApplyLowerTransposePatternsOp()
+
+                res_pass = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(), sequence.bodyTarget, "scf-for-to-while")
+                # Cleanup after scf-for-to-while to eliminate any
+                # bufferization.clone/redundant ops before LLVM lowering.
                 cse = transform.ApplyRegisteredPassOp(
-                    transform.AnyOpType.get(),
-                    sme.result,
-                    "cse",
-                )
-
-                with InsertionPoint(transform.ApplyPatternsOp(cse).patterns):
-                    structured.apply_patterns_linalg_tiling_canonicalization()
-                    loop.apply_patterns_scf_for_loop_canonicalization()
-                
-                ## match looplike
-                looplike = structured.MatchOp.__base__(
-                    transform.AnyOpType.get(),
-                    cse.result,
-                    interface=structured.MatchInterfaceEnum.LoopLikeInterface
-                )
-                ## apply licm
-                transform.apply_licm(
-                    looplike.result,
-                )
-                ## match func from cse
-                funcs = structured.MatchOp.match_op_names(
-                    transform.AnyOpType.get(),
-                    cse.result,
-                    ["func.func"]
-                )
-                ## hoist redudant vector transfers
-                a = transform.structured.HoistRedundantVectorTransfersOp(
-                    transform.AnyOpType.get(),
-                    funcs.result,
-                )
-                ## hoist redundant vector broadcasts
-                b = transform.structured.HoistRedundantVectorBroadcastsOp(
-                    transform.AnyOpType.get(),
-                    a.result,
-                )
-                ## canonicalize
-                transform.ApplyRegisteredPassOp(
-                    transform.AnyOpType.get(),
-                    b.result,
-                    "canonicalize",
-                )
-
-                transform.YieldOp([])
+                    transform.AnyOpType.get(), res_pass.result, "cse")
+                can = transform.ApplyRegisteredPassOp(
+                    transform.AnyOpType.get(), cse.result, "canonicalize")
+                transform.YieldOp([can])
 
         def opt():
             sequence = transform.NamedSequenceOp(
@@ -1351,36 +1820,64 @@ class CPUBackend(BaseBackend):
                 "__transform_main",
                 [transform.AnyOpType.get()],
                 [],
-                arg_attrs = [{"transform.consumed": UnitAttr.get()}],
+                arg_attrs = [{"transform.readonly": UnitAttr.get()}],
             )
             with InsertionPoint(sequence.body):
-                ## include step 1
-                first = transform.IncludeOp(
-                    [transform.AnyOpType.get()],
-                    FlatSymbolRefAttr.get("__step1"),
-                    transform.FailurePropagationMode.Propagate,
-                    [sequence.bodyTarget],
-                )
-                ## include step 2 sme
-                transform.IncludeOp(
-                    [],
-                    FlatSymbolRefAttr.get("__step2_sme"),
-                    transform.FailurePropagationMode.Propagate,
-                    [first],
-                )
-
                 funcs = structured.MatchOp.match_op_names(
-                    transform.OperationType.get("func.func"),
-                    first,
+                    transform.AnyOpType.get(),
+                    sequence.bodyTarget,
                     ["func.func"]
                 )
- 
-                ## for each
+                module = transform.get_parent_op(
+                    transform.AnyOpType.get(),
+                    funcs.result,
+                    deduplicate=True,
+                )
+                optimized_linalgs = transform.IncludeOp(
+                    [transform.AnyOpType.get()],
+                    FlatSymbolRefAttr.get("linalg_opts"),
+                    transform.FailurePropagationMode.Suppress, # Flatten ew can emit failures for non-linalg ew ops, expected
+                    [module],
+                )
+                optimized_linalgs = transform.IncludeOp(
+                    [transform.AnyOpType.get()],
+                    FlatSymbolRefAttr.get("__tile_batch_matmul_sme"),
+                    transform.FailurePropagationMode.Propagate,
+                    [optimized_linalgs],
+                )
+                vectorized = transform.IncludeOp(
+                    [transform.AnyOpType.get()],
+                    FlatSymbolRefAttr.get("__tile_and_vec_sme"),
+                    transform.FailurePropagationMode.Propagate,
+                    [optimized_linalgs],
+                )
+                bufferized = transform.IncludeOp(
+                    [transform.AnyOpType.get()],
+                    FlatSymbolRefAttr.get("__bufferize_schedule"),
+                    transform.FailurePropagationMode.Propagate,
+                    [vectorized],
+                )
+                sme = transform.IncludeOp(
+                    [transform.AnyOpType.get()],
+                    FlatSymbolRefAttr.get("__arm_sme_lowering_schedule"),
+                    transform.FailurePropagationMode.Propagate,
+                    [bufferized],
+                )
+                lowvec = transform.IncludeOp(
+                    [transform.AnyOpType.get()],
+                    FlatSymbolRefAttr.get("__vector_lowering_schedule"),
+                    transform.FailurePropagationMode.Propagate,
+                    [sme],
+                )
+                funcs = structured.MatchOp.match_op_names(
+                    transform.OperationType.get("func.func"),
+                    lowvec,
+                    ["func.func"]
+                )
                 foreach = transform.ForeachOp(
                     [],
                     funcs,
                 )
-                    
                 foreachBody = foreach.body.blocks.append(transform.OperationType.get("func.func"))
                     
                 with InsertionPoint(foreachBody):
@@ -1393,12 +1890,11 @@ class CPUBackend(BaseBackend):
                     )
                     transform.YieldOp([])
  
-                ## include step 2 llvm
                 transform.IncludeOp(
-                    [],
-                    FlatSymbolRefAttr.get("__step2_llvm"),
+                    [transform.AnyOpType.get()],
+                    FlatSymbolRefAttr.get("__lower_to_llvm_schedule"),
                     transform.FailurePropagationMode.Propagate,
-                    [first],
+                    [lowvec],
                 )
 
                 transform.YieldOp([])
@@ -1406,31 +1902,40 @@ class CPUBackend(BaseBackend):
         
         with Context() as ctx, Location.unknown():
             mod = Module.create()
-            ## add attributes to the module
             mod.operation.attributes["transform.with_named_sequence"] = UnitAttr.get()
             
             with InsertionPoint(mod.body):
-                step1()
+                linalg_opts()
+                tile_batch_matmul_sme()
+                tile_matmul_sme()
+                bufferize_schedule()
                 arm_sme_lowering_schedule()
-                lower_to_llvm()
-                step2(FlatSymbolRefAttr.get("__arm_sme_lowering_schedule"), "sme")
+                vector_lowering()
                 opt()
-                step2(FlatSymbolRefAttr.get("__lower_to_llvm"), "llvm")
+                lower_to_llvm()
                 transform_main()
 
             ## Append our transform to the original source
             return src + "\n" + str(mod)
 
-       
-
     @timer
     def _optimize_ttsharedir(self, src: str):
-        if(FORCE_SME or (self.cpu_arch == "aarch64" and "sme" in self.cpu_features)):
+        has_matmul = re.search(r"\blinalg\.(?:batch_)?matmul\b", src) is not None
+        if (os.environ.get("TRITON_SHARED_FORCE_SME_PIPELINE", "0") == "1"):
+            if not has_matmul:
+                warnings.warn("Running SME pipeline on payload without matmul.")
             return self._sme_transform(src)
-        elif (FORCE_SVE or (self.cpu_arch == "aarch64" and "sve" in self.cpu_features)):
+        if (os.environ.get("TRITON_SHARED_FORCE_SVE_PIPELINE", "0") == "1"):
+            return self._sve_transform(src)
+        if not self.cpu_arch == "aarch64":
+            return src
+
+        if ("sme" in self.cpu_features and has_matmul):
+            return self._sme_transform(src)
+        if ("sve" in self.cpu_features):
             return self._sve_transform(src)
 
-
+        warnings.warn("Neither SME or SVE detected/enabled, skipping transform.")
         return src
 
     def _extract_mlir_function(self, filepath: str) -> None:
@@ -1508,7 +2013,9 @@ class CPUBackend(BaseBackend):
             pm.enable_debug()
 
 
-            if FORCE_SME or FORCE_SVE or (self.cpu_arch == "aarch64" and {"sme", "sve"} & set(self.cpu_features)):
+            if os.environ.get("TRITON_SHARED_FORCE_SME_PIPELINE", "0") == "1" or \
+               os.environ.get("TRITON_SHARED_FORCE_SVE_PIPELINE", "0") == "1" or \
+               (self.cpu_arch == "aarch64" and {"sme", "sve"} & set(self.cpu_features)):
                 # DEBUG: run passes one at a time and dump IR between each
                 if kernel_debug_dir:
                     os.makedirs(kernel_debug_dir, exist_ok=True)
@@ -1588,7 +2095,23 @@ class CPUBackend(BaseBackend):
 
     @timer
     def _optimize_llir(self, llir: str):
-        # We don't apply any optimizations now, but we can add passes if needed.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_path = os.path.join(tmpdir, "kernel.ll")
+            llir_path = os.path.join(tmpdir, "ll.ir")
+            Path(src_path).write_text(llir)
+            opt_path = _get_llvm_bin_path("opt")
+            if os.path.exists(opt_path):
+                subprocess.check_call([
+                    opt_path,
+                    "-S",
+                    "-passes=simplifycfg,dse",
+                    src_path,
+                    "-o",
+                    llir_path,
+                ])
+                kernel_debug_dir = _new_debug_dump_dir(llir)
+                _dump_ir_if_needed(kernel_debug_dir, [llir_path])
+                return Path(llir_path).read_text()
         return llir
 
 
@@ -1604,15 +2127,19 @@ class CPUBackend(BaseBackend):
             Path(src_path).write_text(llir)
             llc_path = _get_llvm_bin_path("llc")
             flags = ""
-            if FORCE_SME or (self.cpu_arch == "aarch64" and "sme" in self.cpu_features):
+            if os.environ.get("TRITON_SHARED_FORCE_SME_PIPELINE", "0") == "1" \
+                or (self.cpu_arch == "aarch64" and "sme" in self.cpu_features):
                 flags = (
                     "-mtriple=aarch64-linux-gnu",
-                    "-mattr=+sme,+dotprod",
+                    "-mattr=+sme,+dotprod,+v9a,+v8.5a,+v8.4a,+v8.3a,+v8.2a,+v8.1a,+sve,+sve2",
+                    "-disable-interleaved-load-combine=true",
                 )
-            elif FORCE_SVE or (self.cpu_arch == "aarch64" and "sve" in self.cpu_features):
+            elif os.environ.get("TRITON_SHARED_FORCE_SVE_PIPELINE", "0") == "1" \
+                or (self.cpu_arch == "aarch64" and "sve" in self.cpu_features):
                 flags = (
                     "-mtriple=aarch64-linux-gnu",
-                    "-mattr=+sve,+dotprod",
+                    "-mattr=+sve,+dotprod,+v8.5a,+v8.4a,+v8.3a,+v8.2a,+v8.1a,+spe",
+                    "-disable-interleaved-load-combine=true",
                 )
             
             subprocess.check_call([llc_path, src_path, "-filetype=obj", "-o", dst_path] + list(flags))
