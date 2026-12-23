@@ -1,397 +1,91 @@
-<div align="center">
-  <img src="https://lh5.googleusercontent.com/wzQKEsTFkrgNQO9JjhGH5wFvslJr1saLtLaJ_a6Fp_gNENpvt3VG7BmztwngU9hFJaU4CPwGiw1opQtDvTkLrxWRbO_a12Q-pdESWHgtmheIHcPbOL5ZMC4TSiJVe5ty1w=w3517" alt="Triton logo">
-</div>
+# Triton-CPU：面向 CPU 后端的 Triton 编译器与算子优化工程
 
-The Triton Conference is happening again on September 17th, 2024 in Fremont (CA)!
+本项目是基于 [OpenAI Triton](https://github.com/triton-lang/triton) 与 MLIR（`triton-shared`）构建的 **CPU 后端深度学习算子编译器与性能优化工程**，重点面向 **ARM64 / AArch64（支持 SVE / SME / ArmPL）** 及通用多核 CPU 平台。
 
-If you are interested in attending, please fill up [this form](https://docs.google.com/forms/d/e/1FAIpQLSecHC1lkalcm0h3JDUbspekDX5bmBvMxgVTLaK3e-61bzDDbg/viewform).
+项目的核心目标是打破 Triton 算子对 GPU 硬件的强依赖，使原本面向 GPU 编写的 `@triton.jit` 算子（以及 [FlagGems](https://github.com/flagos-ai/FlagGems) 等大规模 PyTorch 算子库）能够经过 MLIR 多层语义重构与中端优化，高效编译并稳定运行在多核 CPU 上。
 
+---
 
-| **`Documentation`** | **`Nightly Wheels`** |
-|-------------------- | -------------------- |
-| [![Documentation](https://github.com/triton-lang/triton/actions/workflows/documentation.yml/badge.svg)](https://triton-lang.org/) | [![Wheels](https://github.com/triton-lang/triton/actions/workflows/wheels.yml/badge.svg?branch=release/2.0.x)](https://github.com/triton-lang/triton/actions/workflows/wheels.yml) |
+## 核心功能
 
+### 1. Triton IR 到 CPU 机器码全链路编译
+通过 Triton 插件化后端机制（`triton-shared`），实现端到端的四阶段编译与执行流水线：
 
-# Triton
-
-This is the development repository of Triton, a language and compiler for writing highly efficient custom Deep-Learning primitives. The aim of Triton is to provide an open-source environment to write fast code at higher productivity than CUDA, but also with higher flexibility than other existing DSLs.
-
-The foundations of this project are described in the following MAPL2019 publication: [Triton: An Intermediate Language and Compiler for Tiled Neural Network Computations](http://www.eecs.harvard.edu/~htk/publication/2019-mapl-tillet-kung-cox.pdf). Please consider citing this work if you use Triton!
-
-The [official documentation](https://triton-lang.org) contains installation instructions and tutorials.  See also these third-party [Triton puzzles](https://github.com/srush/Triton-Puzzles), which can all be run using the Triton interpreter -- no GPU required.
-
-# Quick Installation
-
-You can install the latest stable release of Triton from pip:
-
-```bash
-pip install triton
-```
-Binary wheels are available for CPython 3.8-3.12 and PyPy 3.8-3.9.
-
-And the latest nightly release:
-
-```bash
-pip install -U --index-url https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/Triton-Nightly/pypi/simple/ triton-nightly
+```text
+Python @triton.jit
+   │  [前端优化] 内联 / 常量折叠 / 广播重排 / CSE / LICM
+   ▼
+Triton IR (TTIR)
+   │  [语义重构] 指针与掩码分析 / 恒真掩码折叠 / ArmPL 拦截 / 转 Linalg + Memref
+   ▼
+TritonShared IR
+   │  [中端优化与代码生成]
+   │    ├─ 冗余 memref.copy 与 vector.transfer 消除（保障 subview 边界精度）
+   │    ├─ ARM SVE / SME Transform Dialect 分块、剥离、向量化与外积融合
+   │    ├─ One-Shot Bufferization + LLVM IR 优化（simplifycfg / dse）
+   │    └─ llc 生成目标架构机器码（.o）
+   ▼
+CPU 运行时（OpenMP 多核并行 + SLEEF 向量数学库 + 零拷贝指针传递）
 ```
 
-# Install from source
+### 2. 结构化访存重构与中端冗余访存消除优化
+- **结构化/非结构化访存分析**：自动识别 Triton 核函数中的显式指针张量运算与掩码，将其重构为 MLIR `memref` 切片视图和 `linalg` 张量算子，使后续分块、融合与 SIMD 向量化成为可能。
+- **冗余内存拷贝消除（`EliminateRedundantMemrefCopy`）**：针对 `StructuredToMemref` 与 Bufferization 阶段产生的冗余 `memref.alloc + copy` 进行视图链追踪、支配关系检查与 IR 提升（Hoisting），严格约束 `subview` 替换规则，在消除多余数据搬运的同时避免越界访问与数值清零问题。
+- **冗余向量访存消除（`EliminateRedundantVectorTransfers`）**：基于 `ViewLikeOpInterface` 进行读用户逃逸分析，消除向量化链路中的冗余 `vector.transfer_read` / `vector.transfer_write` 与无效临时缓冲。
 
-```
-git clone https://github.com/triton-lang/triton.git;
-cd triton;
+### 3. ARM64 硬件特化加速（SVE / SME + ArmPL BLAS）
+- **SVE / SME 向量与矩阵加速**：针对 `aarch64` 架构构建基于 MLIR Transform Dialect 的调度流水线，支持运行时 SVE `vscale` 探测、按位宽精确匹配常规及 widening 矩阵乘、循环剥离（Peeling）与 `arm-sme-outer-product-fusion` 外积融合。
+- **ArmPL BLAS 自动降级**：检测到系统环境存在 ArmPL（`libarmpl`）时，自动将 `tt.dot` 算子降级为 `cblas_sgemm` / `cblas_dgemm` / `cblas_sgemv` / `cblas_dgemv` 调用，并支持转置折叠、`beta` 原地累加与半精度上转计算。
 
-pip install ninja cmake wheel pybind11; # build-time dependencies
-pip install -e python
-```
+### 4. 多核 CPU 并行运行时与算子评测生态
+- **OpenMP 多核并发调度**：将 Triton 的 3D Grid 扁平化映射至 `#pragma omp parallel for`，支持通过 `num_threads` 元数据与 `OMP_NUM_THREADS` 精确控制并发线程数；直接提取 PyTorch Tensor 的 `data_ptr()` 零拷贝传入内核，并链接 `SLEEF` 提供高性能 SIMD 数学函数。
+- **算子库兼容与标准化评测**：
+  - 集成 **FlagGems** 算子库（覆盖 170+ PyTorch 兼容算子及 LLM 融合算子）；
+  - 提供 `python/tutorials/gems_kernel/` 核心算子验证与压测套件（涵盖 `mm`、`bmm`、`addmm`、`baddbmm`、`sum`、`mean`、`cumsum`、`transpose`、`add`、`sub` 等），配合预热（Warm-up）标准化计时机制，用于精准评估纯计算吞吐（GFLOPS）与 PyTorch 数值精度对齐。
 
-Or with a virtualenv:
+---
 
-```
-git clone https://github.com/triton-lang/triton.git;
-cd triton;
+## 目录结构
 
-python -m venv .venv --prompt triton;
-source .venv/bin/activate;
-
-pip install ninja cmake wheel pybind11; # build-time dependencies
-pip install -e python
-```
-
-# Building with a custom LLVM
-
-Triton uses LLVM to generate code for GPUs and CPUs.  Normally, the Triton build
-downloads a prebuilt LLVM, but you can also build LLVM from source and use that.
-
-LLVM does not have a stable API, so the Triton build will not work at an
-arbitrary LLVM version.
-
-1. Find the version of LLVM that Triton builds against.  Check
-`cmake/llvm-hash.txt` to see the current version. For example, if it says:
-       49af6502c6dcb4a7f7520178bd14df396f78240c
-
-   This means that the version of Triton you have builds against
-   [LLVM](https://github.com/llvm/llvm-project) 49af6502.
-
-2. `git checkout` LLVM at this revision.  Optionally, make additional
-   modifications to LLVM.
-
-3. [Build LLVM](https://llvm.org/docs/CMake.html).  For example, you might run
-
-       $ cd $HOME/llvm-project  # your clone of LLVM.
-       $ mkdir build
-       $ cd build
-       $ cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON ../llvm -DLLVM_ENABLE_PROJECTS="mlir;llvm" -DLLVM_TARGETS_TO_BUILD="host;NVPTX;AMDGPU"
-       $ ninja
-
-4. Grab a snack, this will take a while.
-
-5. Build Triton as above, but set the following environment variables.
-
-       # Modify as appropriate to point to your LLVM build.
-       $ export LLVM_BUILD_DIR=$HOME/llvm-project/build
-
-       $ cd <triton install>
-       $ LLVM_INCLUDE_DIRS=$LLVM_BUILD_DIR/include \
-         LLVM_LIBRARY_DIR=$LLVM_BUILD_DIR/lib \
-         LLVM_SYSPATH=$LLVM_BUILD_DIR \
-         pip install -e python
-
-# Tips for building
-
-- Set `TRITON_BUILD_WITH_CLANG_LLD=true` as an environment variable to use clang
-  and lld.  lld in particular results in faster builds.
-
-- Set `TRITON_BUILD_WITH_CCACHE=true` to build with ccache.
-
-- Set `TRITON_HOME=/some/path` to change the location of the `.triton`
-  directory where Triton's cache is located and downloads are stored
-  during the build. By default, this is the user's home directory. It
-  can be changed anytime.
-
-- Pass `--no-build-isolation` to `pip install` to make nop builds faster.
-  Without this, every invocation of `pip install` uses a different symlink to
-  cmake, and this forces ninja to rebuild most of the `.a` files.
-
-- vscode intellisense has some difficulty figuring out how to build Triton's C++
-  (probably because, in our build, users don't invoke cmake directly, but
-  instead use setup.py).  Teach vscode how to compile Triton as follows.
-
-    - Do a local build. Run command `pip install -e python`
-    - Get the full path to the `compile_commands.json` file produced by the build:
-      `find python/build -name 'compile_commands.json' | xargs readlink -f`.
-      You might get a full path similar to `/Users/{username}/triton/python/build/cmake.macosx-11.1-arm64-cpython-3.12/compile_commands.json`
-    - In vscode, install the
-      [C/C++
-      extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode.cpptools),
-      then open the command palette (`Shift + Command + P` on Mac, or `Shift +
-      Ctrl + P` on Windows/Linux) and open `C/C++: Edit Configurations (UI)`.
-    - Open "Advanced Settings" and paste the full path to
-      `compile_commands.json` into the "Compile Commands" textbox.
-
-# Running tests
-
-There currently isn't a turnkey way to run all the Triton tests, but you can
-follow the following recipe.
-
-```shell
-# One-time setup.  Note we have to reinstall local Triton because torch
-# overwrites it with the public version.
-$ pip install scipy numpy torch pytest lit pandas matplotlib && pip install -e python
-
-# Run Python tests using your local GPU.
-$ python3 -m pytest python/test/unit
-
-# Move to builddir.  Fill in <...> with the full path, e.g.
-# `cmake.linux-x86_64-cpython-3.11`.
-$ cd python/build/cmake<...>
-
-# Run C++ unit tests.
-$ ctest -j32
-
-# Run lit tests.
-$ lit test
+```text
+triton-cpu/
+├── include/ & lib/               # Triton 核心 C++ 头文件与前端/通用 Dialect 实现
+├── python/                       # Triton Python 前端、运行时与评测工具
+│   └── tutorials/gems_kernel/    # 核心算子独立精度验证与性能压测脚本
+├── triton-shared/                # CPU 后端编译器插件核心
+│   ├── backend/                  # CPUBackend 编译流水线 (compiler.py) 与 OpenMP 运行时驱动 (driver.py)
+│   ├── lib/Conversion/           # TritonToLinalg / StructuredToMemref / 冗余访存消除 / TritonToArmPL 等 Pass
+│   ├── lib/Dialect/              # TritonStructured / TritonTilingExt / TPtr 等自定义 Dialect
+│   └── language/cpu/             # CPU 端设备数学库接口 (libdevice / SLEEF)
+├── FlagGems/                     # 集成的 Triton 通用算子库与基准测试
+└── test/ & unittest/             # MLIR Lit 测试、C++ 单元测试与 Python 功能测试
 ```
 
-You may find it helpful to make a symlink to the builddir and tell your local
-git to ignore it.
+---
 
-```
-$ ln -s python/build/cmake<...> build
-$ echo build >> .git/info/exclude
-```
+## 快速使用
 
-Then you can e.g. rebuild and run lit with the following command.
-
-```
-$ ninja -C build && ( cd build ; lit test )
-```
-
-# Tips for hacking
-
-For detailed instructions on how to debug Triton's frontend, please refer to this [tutorial](https://triton-lang.org/main/programming-guide/chapter-3/debugging.html). The following includes additional tips for hacking on Triton's backend.
-
-**Helpful environment variables**
-
-- `MLIR_ENABLE_DUMP=1` dumps the IR before every MLIR pass Triton runs, for all
-   kernels. Use `MLIR_ENABLE_DUMP=kernelName` to dump for a specific kernel only.
-  - Triton cache can interfere with the dump. In cases where `MLIR_ENABLE_DUMP=1` does not work, try cleaning your triton cache: `rm -r ~/.triton/cache/*`
-- `LLVM_IR_ENABLE_DUMP=1` dumps the IR before every pass run over the LLVM IR.
-- `TRITON_INTERPRET=1` uses the Triton interpreter instead of running on the
-  GPU.  You can insert Python breakpoints in your kernel code!
-- `TRITON_ENABLE_LLVM_DEBUG=1` passes `-debug` to LLVM, printing a lot of
-  debugging information to stdout.  If this is too noisy, run with just
-  `TRITON_LLVM_DEBUG_ONLY` instead to limit the output.
-
-  An alternative way to reduce output noisiness is running with
-  `LLVM_IR_ENABLE_DUMP=1`, extract the IR before the LLVM pass of interest, and
-  then run LLVM's `opt` standalone, perhaps passing `-debug-only=foo` on the
-  command line.
-- `TRITON_LLVM_DEBUG_ONLY=<comma-separated>` is the equivalent of LLVM's
-  `-debug-only` command-line option. This limits the LLVM debug output to
-  specific pass or component names (which are specified using `#define
-  DEBUG_TYPE` throughout LLVM and Triton) in order to allow the debug output to
-  be less noisy. `TRITON_LLVM_DEBUG_ONLY` allows for one or more comma
-  separated values to be specified (eg
-  `TRITON_LLVM_DEBUG_ONLY="tritongpu-remove-layout-conversions` or
-  `TRITON_LLVM_DEBUG_ONLY="tritongpu-remove-layout-conversions,regalloc"`).
-- `USE_IR_LOC={ttir,ttgir}` reparses the IR such that the location information
-  will be the line number of the IR file with that particular extension,
-  instead of line number of the python file. This can provide a direct mapping
-  from the IR to llir/ptx. When used with performance tools, it can provide a
-  breakdown on IR instructions.
-- `TRITON_PRINT_AUTOTUNING=1` prints out the best autotuning config and total time
-  spent for each kernel after autotuning is complete.
-- `DISABLE_LLVM_OPT` will disable llvm optimizations for make_llir and make_ptx
-  if its value is true when parsing as Bool. Otherwise, it will be parsed as a list
-  of flags to disable llvm optimizations. One usage case is
-  `DISABLE_LLVM_OPT="disable-lsr"`
-  Loop strength reduction is known to cause up to 10% performance changes for
-  certain kernels with register pressure.
-- `TRITON_ALWAYS_COMPILE=1` forces to compile kernels regardless of cache hit.
-- `MLIR_ENABLE_TIMING` dumps the timing information for each MLIR pass.
-- `LLVM_ENABLE_TIMING` dumps the timing information for each LLVM pass.
-- `TRITON_DEFAULT_FP_FUSION` overrides the default behavior of allowing fp fusion (mul+add->fma).
-- `MLIR_ENABLE_REMARK` enables the performance warnings that are emitted as remarks.
-
-# Changelog
-
-Version 2.0 is out! New features include:
-- Many, many bug fixes
-- Performance improvements
-- Backend rewritten to use MLIR
-- Support for kernels that contain back-to-back matmuls (e.g., flash attention)
-
-# Contributing
-
-Community contributions are more than welcome, whether it be to fix bugs or to add new features at [github](https://github.com/triton-lang/triton/). For more detailed instructions, please visit our [contributor's guide](CONTRIBUTING.md).
-
-
-# Compatibility
-
-Supported Platforms:
-  * Linux
-
-Supported Hardware:
-  * NVIDIA GPUs (Compute Capability 7.0+)
-  * AMD GPUs (ROCm 5.2+)
-  * Under development: CPUs
-
-
-
-# Warp Specialization Support
-
-
-Warp specialization enhances kernel performance by utilizing an asynchronous execution model, where different parts of the kernel are handled by separate hardware units. The data communication between these units, via shared memory on the H100, operates with high efficiency. With this in mind, we’ve developed an automatic warp specialization optimization that partitions a user kernel into asynchronous tasks (which map to warp groups on NVIDIA GPU), which naturally execute concurrently, leveraging the hardware’s multitasking warp scheduler. The following sections provide a breakdown of the compiler features developed to enable warp specialization.
-
-
-## Asynchronous Tasks
-
-Warp specialization is built on top of the concept of partitioning the user’s program into asynchronous tasks (referred to as "async tasks" or “tasks” in the following sections). Each async task will be executed by a standalone warp group on the supported hardware, to achieve instruction level parallelism. While optimally and automatically partitioning asynchronous tasks remains a challenge for compilers, our approach to automatic task partitioning has proven effective for kernels similar to typical examples like GEMM and Flash Attention.
-
-To enable warp specialization, user just needs to specify certain autotune flags, i.e., `num_consumer_groups` and `num_buffers_warp_spec`. For example, a warp-specialized GEMM implementation might look like below. You can find a complete example in 09-persistent-matmul.py.
+在完成源码编译并配置好 `TRITON_PLUGIN_DIRS`、`TRITON_SHARED_OPT_PATH` 与 `LLVM_BINARY_DIR` 后，只需在 Python 中切换 Triton 活跃驱动为 `CPUDriver` 即可在 CPU 上运行标准 Triton 算子：
 
 ```python
-@triton.autotune(
-    configs=[
-        triton.Config(
-            {
-                "BLOCK_SIZE_M": 128,
-                "BLOCK_SIZE_N": 256,
-                "BLOCK_SIZE_K": 64,
-                "GROUP_SIZE_M": 8,
-            },
-            num_stages=2,
-            num_warps=4,
-            num_consumer_groups=2,
-            num_buffers_warp_spec=3,
-        ),
-    ],
-    key=["M", "N", "K"],
-)
-@triton.jit
-def matmul_persistent_ws_kernel(
-   a_ptr, b_ptr, c_ptr, M, N, K,
-   stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
-   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-):
-   pid = tl.program_id(axis=0)
-   num_pid_m = tl.cdiv(M, BLOCK_M)
-   num_pid_n = tl.cdiv(N, BLOCK_N)
-   pid_m = pid // num_pid_m
-   pid_n = pid % num_pid_n
-   offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-   offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-   offs_k = tl.arange(0, BLOCK_K)
-   a_ptrs = a_ptr + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
-   b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
-   acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-   for k in range(0, tl.cdiv(K, BLOCK_K)):
-       a = tl.load(a_ptrs)
-       b = tl.load(b_ptrs)
-       acc += tl.dot(a, b)
-       a_ptrs += BLOCK_K * stride_ak
-       b_ptrs += BLOCK_K * stride_bk
-   c = acc.to(tl.float16)
-   c_ptrs = c_ptr + stride_cm * offs_m[:, None] + stride_cn * offs_n[None, :]
-   tl.store(c_ptrs, c)
+import triton
+from triton.backends.triton_shared.driver import CPUDriver
+
+triton.runtime.driver.set_active(CPUDriver())
 ```
 
-The compiler automatically determines how to utilize one producer warp group and two consumer warp groups to execute the kernel. It begins by assigning task IDs to certain anchor operations, which influence the task assignments for the remaining operations. Once the anchor tasks are annotated, the compiler assigns the non-anchor operations to tasks as follows:
+### 常用调试与调优环境变量
 
-- Control dependencies exclusive to an anchor operation are included in the same task as the anchor operation.
-- Data dependencies exclusive to an anchor operation are included in the same task as the anchor operation, unless they are another anchor operation.
-- Control or data dependencies shared between tasks are included in all those tasks.
+| 环境变量 | 说明 |
+|---|---|
+| `OMP_NUM_THREADS` | 控制 CPU 运行时 OpenMP 并行执行线程数 |
+| `TRITON_SHARED_FORCE_SVE_PIPELINE=1` | 强制启用 ARM SVE Transform 向量化流水线 |
+| `TRITON_SHARED_FORCE_SME_PIPELINE=1` | 强制启用 ARM SME 矩阵扩展流水线 |
+| `TRITON_SHARED_DUMP_PATH=<dir>` | 按核函数分目录导出各阶段 MLIR / LLVM IR 便于调试 |
+| `TRITON_PRINT_COMPILE_TIME=1` | 打印各编译阶段耗时 |
 
-For the GEMM example above, the compiler computes a task scheme and annotates it in the IR using MLIR attributes. To illustrate this more clearly, let's use source code annotations. After task propagation:
+---
 
+## 致谢与开源协议
 
-```python
-@triton.jit
-def matmul_persistent_ws_kernel(
-   a_ptr, b_ptr, c_ptr, M, N, K,
-   stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
-   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-):
-   pid = tl.program_id(axis=0) # async_task 0, 1
-   num_pid_m = tl.cdiv(M, BLOCK_M) # async_task 0, 1
-   num_pid_n = tl.cdiv(N, BLOCK_N) # async_task 0, 1
-   pid_m = pid // num_pid_m # async_task 0, 1
-   pid_n = pid % num_pid_n # async_task 0, 1
-   offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M) # async_task 0, 1
-   offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N) # async_task 0, 1
-   offs_k = tl.arange(0, BLOCK_K) # async_task 0
-   a_ptrs = a_ptr + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak) # async_task 0
-   b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn) # async_task 0
-   acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32) # async_task 1
-   for k in range(0, tl.cdiv(K, BLOCK_K)): # async_task 0, 1
-       a = tl.load(a_ptrs)   # async_task 0
-       b = tl.load(b_ptrs)   # async_task 0
-       acc += tl.dot(a, b)   # async_task 1
-       a_ptrs += BLOCK_K * stride_ak # async_task 0
-       b_ptrs += BLOCK_K * stride_bk # async_task 0
-   c = acc.to(tl.float16) # async_task 1
-   c_ptrs = c_ptr + stride_cm * offs_m[:, None] + stride_cn * offs_n[None, :] # async_task 1
-   tl.store(c_ptrs, c) # async_task 1
-```
-
-
-## Data Partitioning
-
-To further improve performance, the compiler will split the same workload across two async tasks  This way, when one task is blocked on a heavy computation (e.g., the dot operation), the other group can execute other operations in parallel. The compiler determines how to divide the work between the two tasks to maximize performance. On the H100 GPU, the compiler will, by default, attempt to split the input tensor A along the M dimension so that each consumer computes half of the output tensor independently. This approach is known as cooperative partitioning. If this split is not advantageous—for instance, if it results in a smaller-than-native `wgmma` instruction—the compiler will instead attempt to split along the N dimension.
-
-The transformed code for the above GEMM kernel with a configured tile size [128, 256, 64] will look like below (using source annotations instead of IR for illustration).
-
-
-```python
-@triton.jit
-def matmul_persistent_ws_kernel(
-   a_ptr, b_ptr, c_ptr, M, N, K,
-   stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
-   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-):
-   pid = tl.program_id(axis=0) # async_task 0, 1, 2
-   num_pid_m = tl.cdiv(M, BLOCK_M) # async_task 0, 1, 2
-   num_pid_n = tl.cdiv(N, BLOCK_N) # async_task 0, 1, 2
-   pid_m = pid // num_pid_m # async_task 0, 1, 2
-   pid_n = pid % num_pid_n # async_task 0, 1, 2
-   offs_m_1 = pid_m * BLOCK_M + tl.arange(0, BLOCK_M // 2) # async_task 0, 1, 2
-   offs_m_2 = pid_m * BLOCK_M + tl.arange(BLOCK_M // 2, BLOCK_M) # async_task 0, 1, 2
-   offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_N) # async_task 0, 1, 2
-   offs_k = tl.arange(0, BLOCK_K) # async_task 0
-   a_ptrs_1 = a_ptr + (offs_m_1[:, None] * stride_am + offs_k[None, :] * stride_ak) # async_task 0
-   a_ptrs_2 = a_ptr + (offs_m_2[:, None] * stride_am + offs_k[None, :] * stride_ak) # async_task 0
-   b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn) # async_task 0
-   acc_1 = tl.zeros((BLOCK_M // 2, BLOCK_N), dtype=tl.float32) # async_task 1
-   acc_1 = tl.zeros((BLOCK_M // 2, BLOCK_N), dtype=tl.float32) # async_task 2
-   for k in range(0, tl.cdiv(K, BLOCK_K)): # async_task 0, 1, 2
-       a_1 = tl.load(a_ptrs_1)   # async_task 0
-       a_2 = tl.load(a_ptrs_2)   # async_task 0
-       b = tl.load(b_ptrs)   # async_task 0
-       acc_1 += tl.dot(a_1, b)   # async_task 1
-       acc_2 += tl.dot(a_2, b)   # async_task 2
-       a_ptrs_1 += BLOCK_K * stride_ak # async_task 0
-       a_ptrs_2 += BLOCK_K * stride_ak # async_task 0
-       b_ptrs += BLOCK_K * stride_bk # async_task 0
-   c_1 = acc_1.to(tl.float16) # async_task 1
-   c_2 = acc_2.to(tl.float16) # async_task 2
-   c_ptrs_1 = c_ptr_1 + stride_cm * offs_m_1[:, None] + stride_cn * offs_n[None, :] # async_task 1
-   c_ptrs_2 = c_ptr_2 + stride_cm * offs_m_2[:, None] + stride_cn * offs_n[None, :] # async_task 2
-   tl.store(c_ptrs_1, c_1) # async_task 1
-   tl.store(c_ptrs_2, c_2) # async_task 2
-```
-
-
-## Code Partitioning
-
-We assume all operations are already marked with a list of taskIds. We first find all communications required between warp groups. Each communication starts from a load operation with a single taskId, and ends at a direct user of the load which belongs to a different taskId. For `ForOps` containing a communication channel, we add additional arguments: `phase` and `bufferIndex`.
-
-We introduce a tuning configuration: `num_buffers_warp_spec`. For each communication channel, if it is within a `forOp`, we use an array of buffers in SMEM to save the results, and size of the array is determined by `num_buffers_warp_spec`. We also use an array of barriers for each communication channel that is inside a `ForOp`. At this pass, four new operations are introduced to correctly synchronize between the producer and the consumer: `ProducerAcquireOp`, `ProducerCommitOp`, `ConsumerWaitOp`, and `ConsumerReleaseOp`. Each of the four new ops take a token, a buffer Index. `ProducerAcquire` and `ConsumerWait` take an additional phase operand.
-
-
-For `ForOps` with multiple task Ids, we clone one copy for each taskId, each copy contains the operations with the specific taskId. In the end, we create multiple `IfOps`, one for each possible taskId. We go through the body of the function, clone the op for each attached task Id and put the cloned op in the right `IfOp`.
-
-To adjust register usage, we introduce two new ops: `RegAllocOp` and `RegDeallocOp`, both taking an integer operand. For each warp group, we decide to insert either `RegAllocOp` or `RegDeallocOp`. The current heuristic is simple: if the task Id is 0, we add `RegDeallocOp`, otherwise we use `RegAllocOp`. The amount of register adjustment can be tuned via `reg_dec_producer` and `reg_inc_consumer`.
-
-This pass also lowers `loadOp`s to `AsyncTMACopyGlobalToLocalOp` or `AsyncCopyGlobalToLocalOp`, so the communication can be expressed via SMEM. For TMA, the producer will become
-`ProducerAcquire` -> `barrier_expect` -> `AsyncTMACopyGlobalToLocalOp`, and the consumer will contain `wait_barrier` -> ops -> `ConsumerRelease`. For non-TMA loads, the producer will become `ProducerAcquire` -> `AsyncCopyGlobalToLocalOp` -> `ProducerCommitOp`, and the consumer will contain `ConsumerWaitOp` -> ops -> `ConsumerRelease`.
+本项目基于 [OpenAI Triton](https://github.com/triton-lang/triton)（MIT License）、[microsoft/triton-shared](https://github.com/microsoft/triton-shared)（MIT License）以及 [FlagOS/FlagGems](https://github.com/flagos-ai/FlagGems)（Apache-2.0 License）构建与扩展。
