@@ -36,16 +36,11 @@ TritonShared IR
 CPU 运行时（OpenMP 多核并行 + SLEEF 向量数学库 + 零拷贝指针传递）
 ```
 
-### 2. 结构化访存重构与中端冗余访存消除优化
-- **结构化/非结构化访存分析**：自动识别 Triton 核函数中的显式指针张量运算与掩码，将其重构为 MLIR `memref` 切片视图和 `linalg` 张量算子，使后续分块、融合与 SIMD 向量化成为可能。
-- **冗余内存拷贝消除（`EliminateRedundantMemrefCopy`）**：针对 `StructuredToMemref` 与 Bufferization 阶段产生的冗余 `memref.alloc + copy` 进行视图链追踪、支配关系检查与 IR 提升（Hoisting），严格约束 `subview` 替换规则，在消除多余数据搬运的同时避免越界访问与数值清零问题。
-- **冗余向量访存消除（`EliminateRedundantVectorTransfers`）**：基于 `ViewLikeOpInterface` 进行读用户逃逸分析，消除向量化链路中的冗余 `vector.transfer_read` / `vector.transfer_write` 与无效临时缓冲。
-
-### 3. ARM64 硬件特化加速（SVE / SME + ArmPL BLAS）
+### 2. ARM64 硬件特化加速（SVE / SME + ArmPL BLAS）
 - **SVE / SME 向量与矩阵加速**：针对 `aarch64` 架构构建基于 MLIR Transform Dialect 的调度流水线，支持运行时 SVE `vscale` 探测、按位宽精确匹配常规及 widening 矩阵乘、循环剥离（Peeling）与 `arm-sme-outer-product-fusion` 外积融合。
 - **ArmPL BLAS 自动降级**：检测到系统环境存在 ArmPL（`libarmpl`）时，自动将 `tt.dot` 算子降级为 `cblas_sgemm` / `cblas_dgemm` / `cblas_sgemv` / `cblas_dgemv` 调用，并支持转置折叠、`beta` 原地累加与半精度上转计算。
 
-### 4. 多核 CPU 并行运行时与算子评测生态
+### 3. 多核 CPU 并行运行时与算子评测生态
 - **OpenMP 多核并发调度**：将 Triton 的 3D Grid 扁平化映射至 `#pragma omp parallel for`，支持通过 `num_threads` 元数据与 `OMP_NUM_THREADS` 精确控制并发线程数；直接提取 PyTorch Tensor 的 `data_ptr()` 零拷贝传入内核，并链接 `SLEEF` 提供高性能 SIMD 数学函数。
 - **算子库兼容与标准化评测**：
   - 集成 **FlagGems** 算子库（覆盖 170+ PyTorch 兼容算子及 LLM 融合算子）；
