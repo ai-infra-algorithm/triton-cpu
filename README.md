@@ -6,6 +6,14 @@
 
 ---
 
+## 核心贡献
+
+- **MLIR 冗余访存消除 Pass 开发**：基于 MLIR C++ 独立设计并实现 `EliminateRedundantMemrefCopy` 与 `EliminateRedundantVectorTransfers` 两个中端优化 Pass（约 1000 行 C++）。通过 `ReinterpretCast`/`SubView` 视图链分析、支配关系检查与 IR 提升（Hoisting），消除 `StructuredToMemref` 阶段多余的 `memref.alloc + copy`；结合 `ViewLikeOpInterface` 做读用户逃逸分析，消除向量化后的冗余 `vector.transfer_read/write`，并解决多类边界/掩码场景下的数值精度问题。
+- **SVE 分块调优与运行时排障**：在 SVE Transform Dialect 流水线中调整二级分块策略；排查并修复 CPU C++ Launcher（CPython 扩展 + OpenMP）中 `num_threads` 元数据解析缺陷及 `testing.py` 计时 Hook 误差；建立 3~5 步 Warm-up 标准化评测规范，并构建覆盖 10 类核心算子（GEMM/BMM/Reduce/Cumsum/Transpose 等）的端到端精度与性能回归验证集（`python/tutorials/gems_kernel/`）。
+- **优化效果**：在多维度矩阵乘法测评上实现 CPU 端吞吐量净提升 **80~135 GFLOPS**，测试集全部算子与 PyTorch **100% 精度对齐**。
+
+---
+
 ## 核心功能
 
 ### 1. Triton IR 到 CPU 机器码全链路编译
